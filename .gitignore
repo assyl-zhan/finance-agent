@@ -1,0 +1,6 @@
+.env
+/finance/
+
+*.pdf
+*.xls
+*.xlsx
