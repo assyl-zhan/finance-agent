@@ -2,9 +2,10 @@ from anthropic import Anthropic
 from dotenv import load_dotenv
 import os
 import json
-from datetime import date
-from db.connect import insert_transaction, get_connection
+from datetime import date, datetime
+from db.connect import insert_transaction, get_connection, get_transactions, get_summary, spending_by_purpose
 import psycopg
+from decimal import Decimal
 
 load_dotenv()
 
@@ -12,12 +13,23 @@ client = Anthropic(api_key=os.getenv("API_KEY"))
 
 def get_time():
     return date.today()
+
+def json_default(object):
+    if isinstance(object, Decimal):
+        return float(object)
+
+    if isinstance(object, (date, datetime)):
+        return object.isoformat()
+
+    raise TypeError(f"Cannot serialize the current {type(object)}")
+
+
 def build_system_prompt():
 
     return f"""
     You are a personal finance assistant inside a Telegram bot. You help one user record their transactions.
 
-    Today's date is {get_time()}. Use it to turn phrases like "today" or "yesterday" into exact dates.
+    Today's date is {get_time()}. Use it to turn phrases like "today" or "yesterday" into exact dates. Also, if you use get_transaction tool and end_date is not given, set it as today's date.
 
     Tools:
     - add_transactions: saves one or more transactions to the database.
@@ -103,21 +115,139 @@ tools = [{
         },
         "required": ["transactions"],
     },
-}]
+},
+{
+    "name": "get_transactions",
+    "description": (
+        "Fetch the user's saved transactions for a period. Both dates are inclusive. "
+        "Use this whenever the user asks about spending or income over a time range. "
+        "Returns a list of rows with purpose, value and time. "
+        "Resolve relative periods like 'last month' or 'this week' into exact dates "
+        "using today's date from the system prompt."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "start_date": {
+                "type": "string",
+                "description": (
+                    "First day of the period, format YYYY-MM-DD (inclusive). "
+                    "Omit it if the user gave no period; it then defaults to 30 days "
+                    "before end_date."
+                ),
+            },
+            "end_date": {
+                "type": "string",
+                "description": (
+                    "Last day of the period, format YYYY-MM-DD (inclusive). "
+                    "If the user gave no end date, use today's date."
+                ),
+            },
+        },
+        "required": ["end_date"],
+    },
+},
+{
+    "name": "get_summary",
+    "description": (
+        "Get totals for a period: total income, total spending and the number of "
+        "transactions. Both dates are inclusive. Use this for questions like "
+        "'how much did I spend?', 'how much did I earn?' or 'what is my balance?'. "
+        "To compare two periods, call it once for each period. "
+        "Do not use get_transactions to add up amounts. For a breakdown by "
+        "purpose, use spending_by_purpose instead."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "start_date": {
+                "type": "string",
+                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
+            },
+        },
+        "required": ["start_date", "end_date"],
+    },
+},
+{
+    "name": "spending_by_purpose",
+    "description": (
+        "Get total spending grouped by purpose (the exact text from the bank "
+        "statement), with the number of transactions for each, largest first. "
+        "Both dates are inclusive. Use this for questions like 'where did my "
+        "money go?', 'what are my top expenses?' or 'how much did I spend at "
+        "Magnum?'. Set keyword to filter to purposes containing a word. "
+        "The same shop can appear under several slightly different names, so "
+        "group similar ones together when you answer. "
+        "For period totals use get_summary. For a list of individual "
+        "transactions use get_transactions."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "start_date": {
+                "type": "string",
+                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of purposes to return. Defaults to 10, maximum 50.",
+            },
+            "keyword": {
+                "type": "string",
+                "description": (
+                    "Optional. Only include purposes containing this text, "
+                    "case-insensitive, for example 'magnum'."
+                ),
+            },
+        },
+        "required": ["start_date", "end_date"],
+    },
+}
+]
 
-
-def add_transaction(purpose, value, time):
-
-    try:
-
-        insert_transaction(purpose, value, time)
-        return {"status": "ok", "message": "transaction inserted succesfully"}
-    
-    except psycopg.Error as e:
-        return {"status": "error", "message": f"{e}"}
     
 
 def run_tool(name, inputs):
+
+    try:
+
+        with get_connection() as conn:
+
+            if name == "add_transactions":
+                length = len(inputs.get("transactions"))
+
+                for transaction in inputs.get("transactions", []):
+                
+                    insert_transaction(conn, **transaction)
+                return json.dumps({"status": "ok", "content": f"{length} records are saved"})
+
+            elif name == "get_transactions":
+                
+                result = get_transactions(conn, **inputs)
+                
+                return json.dumps({"status": "ok", "content": result}, default=json_default)
+
+            elif name == "get_summary":
+                result = get_summary(conn, **inputs)
+                return json.dumps({"status": "ok", "content": result}, default=json_default)
+
+            elif name == "spending_by_purpose":
+                result = spending_by_purpose(conn, **inputs)
+                return json.dumps({"status": "ok", "content": result}, default=json_default)
+
+    except (psycopg.Error, ValueError) as e:
+
+        return json.dumps({"status": "error", "content": str(e)})
+        
+    return json.dumps({"status": "error", "content": "Invalid tool name!"})
 
     if name == "add_transactions":
         length = len(inputs.get("transactions"))
@@ -133,6 +263,31 @@ def run_tool(name, inputs):
             return json.dumps({"status": "error", "content": f"{e}"})
 
         return json.dumps({"status": "ok", "content": f"{length} records are saved"})
+
+    elif name == "get_transactions":
+
+        try:
+            with get_connection() as conn:
+
+                result = get_transactions(conn, **inputs)
+
+                return json.dumps({"status": "ok", "content": result}, default=json_default)
+        
+        except (psycopg.Error, ValueError) as e:
+
+            return json.dumps({"status": "error", "content": str(e)})
+        
+    elif name == "get_summary":
+
+        try:
+            with get_connection() as conn:
+                result = get_summary(conn, **inputs)
+                return json.dumps({"status": "ok", "content": result}, default=json_default)
+            
+        except (psycopg.Error, ValueError) as e:
+        
+            return json.dumps({"status": "error", "content": str(e)})
+
 
     return json.dumps({"status": "error", "content": "Invalid tool name!"})
 
