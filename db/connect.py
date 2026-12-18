@@ -20,17 +20,17 @@ def insert_transaction(conn, purpose, value, time):
         cur.execute("INSERT INTO transactions (purpose, value, time) VALUES (%s, %s, %s)", (purpose, value, time))
 
 
-def get_transactions(conn, start, end):
+def get_transactions(conn, start_date, end_date):
 
-    if start:
-        fixed_end = date.fromisoformat(end) + timedelta(days=1)
+    if start_date:
+        fixed_end = date.fromisoformat(end_date) + timedelta(days=1)
     else:
-        fixed_end = date.fromisoformat(end) + timedelta(days=1)
-        start = fixed_end - timedelta(days=30)
+        fixed_end = date.fromisoformat(end_date) + timedelta(days=1)
+        start_date = fixed_end - timedelta(days=30)
     
 
     with conn.cursor(row_factory=dict_row) as cur:
-        result = cur.execute("SELECT * FROM transactions WHERE time >= %s AND time < %s ORDER BY time", (start, fixed_end))
+        result = cur.execute("SELECT * FROM transactions WHERE time >= %s AND time < %s ORDER BY time", (start_date, fixed_end))
         response = result.fetchall()
         return response
 
@@ -41,7 +41,7 @@ def get_summary(conn, start_date, end_date):
         query = """
             SELECT
                 SUM(value) FILTER (WHERE value > 0) AS income,
-                SUM(value) FILTER (WHERE value < 0) AS spendings,
+                -SUM(value) FILTER (WHERE value < 0) AS spendings,
                 COUNT(*) AS n
             FROM transactions
             WHERE time >= %s AND time < %s
@@ -55,9 +55,9 @@ def spending_by_purpose(conn, start_date, end_date, limit=15, keyword=None):
     with conn.cursor(row_factory=dict_row) as cur:
         if keyword:
             query = """
-                SELECT purpose, SUM(value) AS sum_value, COUNT(*) AS n
+                SELECT purpose, -SUM(value) AS sum_value, COUNT(*) AS n
                 FROM transactions
-                WHERE time >= %s AND time < %s AND purpose ILIKE "%s"
+                WHERE time >= %s AND time < %s AND purpose ILIKE "%s" AND value < 0
                 GROUP BY purpose
                 ORDER BY sum_value ASC
                 LIMIT %s
@@ -66,9 +66,9 @@ def spending_by_purpose(conn, start_date, end_date, limit=15, keyword=None):
             result = cur.execute(query, (start_date, end_date, f"%{keyword}%", limit))
             return result.fetchall()
         else:
-            query = """SELECT purpose, SUM(value) AS sum_value, COUNT(*) AS n
+            query = """SELECT purpose, -SUM(value) AS sum_value, COUNT(*) AS n
                 FROM transactions
-                WHERE time >= %s AND time < %s
+                WHERE time >= %s AND time < %s AND value < 0
                 GROUP BY purpose
                 ORDER BY sum_value ASC
                 LIMIT %s;
@@ -77,8 +77,71 @@ def spending_by_purpose(conn, start_date, end_date, limit=15, keyword=None):
             result = cur.execute(query, (start_date, end_date, limit))
             return result.fetchall()
 
-        
+
+def totals_by_period(conn, start_date, end_date, granularity):
+
+    if granularity not in ("week", 'day', 'month'):
+        raise ValueError("Invalid granularity!")
+
+    end_date = date.fromisoformat(end_date) + timedelta(days=1)
+
+    with conn.cursor(row_factory=dict_row) as cur:
+
+        query = """SELECT 
+            date_trunc(%s, time)::date AS period,
+            -COALESCE(SUM(value) FILTER(WHERE value < 0), 0) AS spendings,
+            COALESCE(SUM(value) FILTER(WHERE value > 0), 0) AS income,
+            COUNT(*) FILTER(WHERE value < 0) AS n_spendings,
+            COUNT(*) FILTER(WHERE value > 0) AS n_income
+            FROM transactions
+            WHERE time >= %s AND time < %s
+            GROUP BY 1
+            ORDER BY 1;
+            """
+
+        result = cur.execute(query, (granularity, start_date, end_date))
+        return result.fetchall()
 
 
+def find_patterns(conn, start_date, end_date):
 
-    
+    end_date = date.fromisoformat(end_date) + timedelta(days=1)
+    with conn.cursor(row_factory=dict_row) as cur:
+
+        query = """
+                SELECT 
+                    purpose, 
+                    COUNT(DISTINCT date_trunc('month', time)) AS months,
+                    COUNT(*) AS n,
+                    -AVG(value) AS average,
+                    -MAX(value) AS max,
+                    -MIN(value) AS min
+                FROM transactions
+                WHERE time >= %s AND time < %s AND value < 0
+                GROUP BY purpose
+                HAVING COUNT(DISTINCT date_trunc('month', time)) >= 2;
+                """
+
+        result = cur.execute(query, (start_date, end_date))
+        return result.fetchall()
+
+def weekdays(conn, start_date, end_date):
+    end_date = date.fromisoformat(end_date) + timedelta(days=1)
+
+    with conn.cursor(row_factory=dict_row) as cur:
+
+        query = """
+                SELECT 
+                    EXTRACT(isodow FROM time AT TIME ZONE 'Asia/Almaty')::int AS weekday,
+                    COALESCE(SUM(value) FILTER(WHERE value > 0), 0) AS income,
+                    COALESCE(-SUM(value) FILTER(WHERE value < 0), 0) AS spendings,
+                    COUNT(*) FILTER(WHERE value < 0) AS n,
+                    -AVG(value) FILTER(WHERE value < 0) AS average
+                FROM transactions
+                WHERE time >= %s AND time < %s
+                GROUP BY 1
+                ORDER BY 1
+                """
+
+        result = cur.execute(query, (start_date, end_date))
+        return result.fetchall()
