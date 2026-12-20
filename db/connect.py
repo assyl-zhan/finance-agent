@@ -59,7 +59,7 @@ def spending_by_purpose(conn, start_date, end_date, limit=15, keyword=None):
                 FROM transactions
                 WHERE time >= %s AND time < %s AND purpose ILIKE "%s" AND value < 0
                 GROUP BY purpose
-                ORDER BY sum_value ASC
+                ORDER BY sum_value DESC
                 LIMIT %s
                 """
             
@@ -70,7 +70,7 @@ def spending_by_purpose(conn, start_date, end_date, limit=15, keyword=None):
                 FROM transactions
                 WHERE time >= %s AND time < %s AND value < 0
                 GROUP BY purpose
-                ORDER BY sum_value ASC
+                ORDER BY sum_value DESC
                 LIMIT %s;
                 """
             

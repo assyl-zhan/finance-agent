@@ -4,13 +4,20 @@ import os
 import json
 from datetime import date, datetime
 from db.connect import insert_transaction, get_connection, get_transactions, get_summary, spending_by_purpose, totals_by_period, find_patterns, weekdays
+from visuals import total_period_bar_chart, purpose_pie
 import psycopg
 from decimal import Decimal
 import traceback
+import io
+import telebot
 
 load_dotenv()
 
 client = Anthropic(api_key=os.getenv("API_KEY"))
+image_bot = telebot.TeleBot(token=os.getenv("token"))
+
+def send_photo(chat_id, image):
+    image_bot.send_photo(chat_id, io.BytesIO(image))
 
 def get_time():
     return date.today().strftime("%A %Y-%m-%d")
@@ -340,12 +347,87 @@ tools = [{
         },
         "required": ["start_date", "end_date"],
     },
+},
+{
+    "name": "chart_totals_by_period",
+    "description": (
+        "Draw a bar chart of spending per day, week or month and send it to the "
+        "user as an image. Both dates are inclusive. Use this only when the user "
+        "asks for a chart, graph or visual of how spending changed over time, "
+        "such as 'show me a chart of my spending by week'. The image is sent "
+        "directly to the user, and you only get a short confirmation, so you "
+        "cannot see the numbers in it. If you also need the numbers to describe "
+        "the result, call totals_by_period separately. Choose granularity by the "
+        "length of the period: day for up to about a month, week for one to "
+        "three months, month for longer. If there is no data in the period, no "
+        "chart is made. Do not use this for a single total (use get_summary) or "
+        "for a breakdown by purpose."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "start_date": {
+                "type": "string",
+                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
+            },
+            "granularity": {
+                "type": "string",
+                "enum": ["day", "week", "month"],
+                "description": "Size of each bar. Weeks start on Monday.",
+            },
+        },
+        "required": ["start_date", "end_date", "granularity"],
+    },
+},
+{
+    "name": "chart_spending_by_purpose",
+    "description": (
+        "Draw a pie chart of spending by purpose and send it to the user as an "
+        "image. Both dates are inclusive. The chart shows the largest purposes "
+        "as slices and groups all smaller ones into one 'Other' slice. Use this "
+        "only when the user asks for a chart, graph or visual of where their "
+        "money went, such as 'show me a pie chart of my spending in November'. "
+        "The image is sent directly to the user. You also get the same data as "
+        "spending_by_purpose (purpose, sum_value as a positive number, and n for "
+        "the number of transactions, largest first), so you can describe the "
+        "result in your reply without calling spending_by_purpose. The same shop "
+        "can appear under several slightly different purposes, so group similar "
+        "ones when you describe it. Set keyword to chart only purposes "
+        "containing a word. If there is no spending in the period, no chart is "
+        "made. Do not use this for a single total (use get_summary) or for a "
+        "trend over time (use chart_totals_by_period)."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "start_date": {
+                "type": "string",
+                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
+            },
+            "keyword": {
+                "type": "string",
+                "description": (
+                    "Optional. Only include purposes containing this text, "
+                    "case-insensitive, for example 'magnum'."
+                ),
+            },
+        },
+        "required": ["start_date", "end_date"],
+    },
 }
 ]
 
     
 
-def run_tool(name, inputs):
+def run_tool(name, inputs, chat_id):
 
     try:
 
@@ -384,7 +466,26 @@ def run_tool(name, inputs):
             elif name == "spending_by_weekday":
                 result = weekdays(conn, **inputs)
                 return json.dumps({"status": "ok", "content": result}, default=json_default)
-            
+
+            elif name == "chart_totals_by_period":
+
+                rows = totals_by_period(conn, **inputs)
+                x = [row["period"].strftime("%d %b") for row in rows]
+                y = [float(row["spendings"]) for row in rows]
+
+                result = total_period_bar_chart(x, y, inputs["granularity"])
+
+                send_photo(chat_id, result)
+                return json.dumps({"status": "ok", "content": "Image sent to the user!"})
+
+            elif name == "chart_spending_by_purpose":
+                records = spending_by_purpose(conn, **inputs)
+
+                result = purpose_pie(records)
+
+                send_photo(chat_id, result)
+                return json.dumps({"status": "ok", "content": "Image sent to the user!"})
+
             print("TOOL:", name, inputs)
 
     except (psycopg.Error, ValueError) as e:
@@ -435,7 +536,7 @@ def run_turn(chat_id, user_input):
 
                 for block in response.content:
                     if block.type == "tool_use":
-                        result = run_tool(block.name, block.input)
+                        result = run_tool(block.name, block.input, chat_id)
 
                         tool_result.append({
 
