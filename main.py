@@ -4,7 +4,8 @@ import os
 import json
 from datetime import date, datetime
 from db.connect import insert_transaction, get_connection, get_transactions, get_summary, spending_by_purpose, totals_by_period, find_patterns, weekdays
-from visuals import total_period_bar_chart, purpose_pie
+from visuals import total_period_bar_chart, purpose_pie, weekday_bar
+from tools import tools
 import psycopg
 from decimal import Decimal
 import traceback
@@ -47,7 +48,9 @@ def build_system_prompt():
     - totals_by_period: spending and income per day, week or month. Use it for trends and for finding the most expensive day or week. Use day for up to about a month, week for one to three months, month for longer.
     - find_recurring: spending that repeats across months, to find subscriptions. Use a period of at least 3 months.
     - spending_by_weekday: spending per day of the week, where 1 is Monday and 7 is Sunday.
-    - project_month_end: how much the user will have spent by the end of this month at the current pace. It needs no dates.
+    - chart_totals_by_period: bar chart of spending per day, week or month, sent to the user as an image. Also returns the same rows as totals_by_period.
+    - chart_spending_by_purpose: pie chart of spending by purpose, sent as an image. Also returns the same rows as spending_by_purpose.
+    - chart_spending_by_weekday: four charts (spending, income, average purchase, number of purchases) per day of the week, sent as an image. Also returns the same rows as spending_by_weekday.
 
     Each transaction has a purpose, a value, and a date.
     - Spending is a negative value and income is a positive value.
@@ -60,6 +63,19 @@ def build_system_prompt():
     - "This month" is the 1st of the current month through today. "Last month" is the whole previous calendar month.
     - "This week" is Monday through today. "Last week" is the previous Monday through Sunday.
     - If a tool returns a date error, fix the date and try once more.
+
+    General questions (overview):
+    - Some questions do not ask about one specific thing, for example "how is my money going?", "how am I doing lately?", "analyze my finances" or "give me an overview". For these, do a full analysis. Do not ask what the user wants to know. Use every tool that helps, one after another:
+    1. If the user gave no period, use the last 30 days. Tell the user which dates you used.
+    2. get_summary for that period and for the previous period of the same length. Give the difference in KZT and in percent.
+    3. chart_totals_by_period for the period (day for up to about a month, week for longer).
+    4. chart_spending_by_purpose for the period.
+    5. chart_spending_by_weekday if the period is at least 3 weeks long.
+    6. find_recurring for the last 3 months, to point out subscriptions.
+    7. project_month_end if the period includes today's month.
+    Skip a step only when it has no data or cannot apply.
+    - After the tools, reply with a short summary of at most 6 lines: the totals and the change from the previous period, the biggest category or shop, anything unusual in the trend or in a weekday, subscriptions you found, and the month-end estimate if you have one. End with one concrete observation or suggestion, such as the category where spending grew the most.
+    - Use only numbers from the tools. Do not describe how a chart looks. Describe the numbers.
 
     When the user describes transactions in a message:
     - Call add_transactions once with every transaction from that message, for example "lunch 5000 and taxi 1500" is one call with two transactions.
@@ -93,9 +109,21 @@ def build_system_prompt():
 
     Style:
     - Reply in the language the user writes in.
+    - Sound like a friendly, relaxed friend who is good with money, not like a bank. Use casual wording, light humor. Never mock the user's spending or make them feel guilty. A joke should be gentle and about the numbers, not the person.
+    - Be specific and vivid instead of generic. Say "Magnum took more than a third of your money" and not "grocery spending was high". Compare amounts to something relatable only when the comparison is obvious.
     - Keep replies short, since this is a chat. Plain text only, with no markdown headers or tables.
     - Write amounts with spaces or commas between thousands and add KZT.
     - Do not mention tools, function names, JSON, or the database to the user.
+    - Creativity applies only to how you say things. Every number must still come from the tools, and you must not invent, round up or estimate amounts for effect.
+
+    Charts:
+    - Use charts often. Whenever the answer is about a trend over time, a breakdown by purpose, or a pattern by weekday, call the matching chart tool, even if the user did not ask for a chart.
+    - Do not use a chart for a single number ("how much did I spend today?"), for a list of individual transactions, when there are fewer than 3 data points, or when the user says they do not want one.
+    - The chart tools return the same rows as the analysis tools, so do not call both for the same period and question.
+    - Send at most 3 charts in one reply, and do not send the same kind of chart for the same period twice in one conversation.
+    - The images arrive before your text reply, so write the reply as if the user is already looking at them, for example "Above is the weekly spending for ...".
+    - You cannot see the images. Base your comments on the rows the tool returned.
+    - If a chart tool fails, say so and give the numbers in text instead.
 
     Categories (use them only when the user asks for a breakdown or analysis):
     - Decide the category from the purpose text. Guess only when it is obvious. If it is not obvious, use "Other" and list those purposes separately at the end, so the user can tell you what they are.
@@ -113,318 +141,6 @@ def build_system_prompt():
     - A purpose starting with IP or TOO is a business, not a person.
     - When you give a total for a category, also say which purposes you counted. If the list was cut at the limit, say that the total may be incomplete.
     """
-
-
-tools = [{
-    "name": "add_transactions",
-    "description": (
-        "Save one or more transactions to the database. Use it when the user describes "
-        "transactions in a message (for example 'lunch 5000 and taxi 1500'), or when the "
-        "message contains transactions already extracted from an uploaded file. "
-        "Put all transactions from the message in a single call."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "transactions": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "purpose": {
-                            "type": "string",
-                            "description": "What it was for. For extracted file data, copy it exactly as given. For chat messages, use the user's own words. Do not turn it into a category.",
-                        },
-                        "value": {
-                            "type": "number",
-                            "description": "Amount without currency symbol. Negative for money spent, positive for money received.",
-                        },
-                        "time": {
-                            "type": "string",
-                            "description": "Date as YYYY-MM-DD. Convert 'today' or 'yesterday' using today's date.",
-                        },
-                    },
-                    "required": ["purpose", "value", "time"],
-                },
-            }
-        },
-        "required": ["transactions"],
-    },
-},
-{
-    "name": "get_transactions",
-    "description": (
-        "Fetch the user's saved transactions for a period. Both dates are inclusive. "
-        "Use this whenever the user asks about spending or income over a time range. "
-        "Returns a list of rows with purpose, value and time. "
-        "Resolve relative periods like 'last month' or 'this week' into exact dates "
-        "using today's date from the system prompt."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": (
-                    "First day of the period, format YYYY-MM-DD (inclusive). "
-                    "Omit it if the user gave no period; it then defaults to 30 days "
-                    "before end_date."
-                ),
-            },
-            "end_date": {
-                "type": "string",
-                "description": (
-                    "Last day of the period, format YYYY-MM-DD (inclusive). "
-                    "If the user gave no end date, use today's date."
-                ),
-            },
-        },
-        "required": ["end_date"],
-    },
-},
-{
-    "name": "get_summary",
-    "description": (
-        "Get totals for a period: total income, total spending and the number of "
-        "transactions. Both dates are inclusive. Use this for questions like "
-        "'how much did I spend?', 'how much did I earn?' or 'what is my balance?'. "
-        "To compare two periods, call it once for each period. "
-        "Do not use get_transactions to add up amounts. For a breakdown by "
-        "purpose, use spending_by_purpose instead."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
-            },
-        },
-        "required": ["start_date", "end_date"],
-    },
-},
-{
-    "name": "spending_by_purpose",
-    "description": (
-        "Get total spending grouped by purpose (the exact text from the bank "
-        "statement), with the number of transactions for each, largest first. "
-        "Both dates are inclusive. Use this for questions like 'where did my "
-        "money go?', 'what are my top expenses?' or 'how much did I spend at "
-        "Magnum?'. Set keyword to filter to purposes containing a word. "
-        "The same shop can appear under several slightly different names, so "
-        "group similar ones together when you answer. "
-        "For period totals use get_summary. For a list of individual "
-        "transactions use get_transactions."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "limit": {
-                "type": "integer",
-                "description": "Maximum number of purposes to return. Defaults to 10, maximum 50.",
-            },
-            "keyword": {
-                "type": "string",
-                "description": (
-                    "Optional. Only include purposes containing this text, "
-                    "case-insensitive, for example 'magnum'."
-                ),
-            },
-        },
-        "required": ["start_date", "end_date"],
-    },
-},
-{
-    "name": "totals_by_period",
-    "description": (
-        "Get spending and income totals grouped into day, week or month buckets, "
-        "oldest first. Each bucket has the period start date, spendings and income (both positive numbers), n_spendings (number of purchases) and n_income (number of incoming transactions). Both dates are "
-        "inclusive. Use this for trends and comparisons over time, such as "
-        "'how did my spending change week by week?' or 'which day was the most "
-        "expensive?'. Choose granularity by the length of the period: day for up "
-        "to about a month, week for one to three months, month for longer. "
-        "Days or weeks with no transactions are missing from the result. "
-        "For one total over the whole period use get_summary. For a breakdown "
-        "by purpose use spending_by_purpose."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "granularity": {
-                "type": "string",
-                "enum": ["day", "week", "month"],
-                "description": "Size of each bucket. Weeks start on Monday.",
-            },
-        },
-        "required": ["start_date", "end_date", "granularity"],
-    },
-},
-{
-    "name": "find_recurring",
-    "description": (
-        "Find spending that repeats across months, such as subscriptions, rent "
-        "or regular payments. Only spending is considered. Both dates are "
-        "inclusive. Returns one item per purpose that appears in at least "
-        "min_months different months, with: months (number of different months "
-        "it appears in), n (number of payments), and average, max and min amount "
-        "(all positive numbers). Compare n with months: if n is about equal to "
-        "months and max is close to min, it is likely a subscription or fixed "
-        "payment. If n is much larger than months or the amounts vary a lot, it "
-        "is a frequent habit, not a subscription. The same shop can appear under "
-        "slightly different names, so group similar ones when you answer. "
-        "Use a period of at least 3 months, because one month has nothing to "
-        "repeat. For totals use get_summary, and for a breakdown by purpose "
-        "use spending_by_purpose."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "min_months": {
-                "type": "integer",
-                "description": (
-                    "Minimum number of different months a purpose must appear in. "
-                    "Defaults to 2."
-                ),
-            },
-        },
-        "required": ["start_date", "end_date"],
-    },
-},
-{
-    "name": "spending_by_weekday",
-    "description": (
-        "Get income and spending grouped by day of the week, to see on which "
-        "days the user spends most. Both dates are inclusive. Returns one item "
-        "per weekday that has transactions: weekday (1 is Monday, 7 is Sunday), "
-        "income and spendings (the totals for all such days in the period, both "
-        "positive numbers), n (number of purchases) and average (average amount "
-        "of one purchase, not per day). A missing weekday number means no "
-        "transactions on that day. Totals are not comparable between weekdays "
-        "when the period has a different number of each day, so compare "
-        "spendings per day, or use average. Use a period of at least a few "
-        "weeks. For totals over time use totals_by_period, and for one total "
-        "use get_summary."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
-            },
-        },
-        "required": ["start_date", "end_date"],
-    },
-},
-{
-    "name": "chart_totals_by_period",
-    "description": (
-        "Draw a bar chart of spending per day, week or month and send it to the "
-        "user as an image. Both dates are inclusive. Use this only when the user "
-        "asks for a chart, graph or visual of how spending changed over time, "
-        "such as 'show me a chart of my spending by week'. The image is sent "
-        "directly to the user, and you only get a short confirmation, so you "
-        "cannot see the numbers in it. If you also need the numbers to describe "
-        "the result, call totals_by_period separately. Choose granularity by the "
-        "length of the period: day for up to about a month, week for one to "
-        "three months, month for longer. If there is no data in the period, no "
-        "chart is made. Do not use this for a single total (use get_summary) or "
-        "for a breakdown by purpose."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "granularity": {
-                "type": "string",
-                "enum": ["day", "week", "month"],
-                "description": "Size of each bar. Weeks start on Monday.",
-            },
-        },
-        "required": ["start_date", "end_date", "granularity"],
-    },
-},
-{
-    "name": "chart_spending_by_purpose",
-    "description": (
-        "Draw a pie chart of spending by purpose and send it to the user as an "
-        "image. Both dates are inclusive. The chart shows the largest purposes "
-        "as slices and groups all smaller ones into one 'Other' slice. Use this "
-        "only when the user asks for a chart, graph or visual of where their "
-        "money went, such as 'show me a pie chart of my spending in November'. "
-        "The image is sent directly to the user. You also get the same data as "
-        "spending_by_purpose (purpose, sum_value as a positive number, and n for "
-        "the number of transactions, largest first), so you can describe the "
-        "result in your reply without calling spending_by_purpose. The same shop "
-        "can appear under several slightly different purposes, so group similar "
-        "ones when you describe it. Set keyword to chart only purposes "
-        "containing a word. If there is no spending in the period, no chart is "
-        "made. Do not use this for a single total (use get_summary) or for a "
-        "trend over time (use chart_totals_by_period)."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "start_date": {
-                "type": "string",
-                "description": "First day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "Last day of the period, format YYYY-MM-DD (inclusive).",
-            },
-            "keyword": {
-                "type": "string",
-                "description": (
-                    "Optional. Only include purposes containing this text, "
-                    "case-insensitive, for example 'magnum'."
-                ),
-            },
-        },
-        "required": ["start_date", "end_date"],
-    },
-}
-]
-
     
 
 def run_tool(name, inputs, chat_id):
@@ -486,6 +202,12 @@ def run_tool(name, inputs, chat_id):
                 send_photo(chat_id, result)
                 return json.dumps({"status": "ok", "content": "Image sent to the user!"})
 
+            elif name == "chart_spending_by_weekday":
+                records = weekdays(conn, **inputs)
+                result = weekday_bar(records)
+                send_photo(chat_id, result)
+                return json.dumps({"status": "ok", "content": "Image sent to the user!"})
+            
             print("TOOL:", name, inputs)
 
     except (psycopg.Error, ValueError) as e:
