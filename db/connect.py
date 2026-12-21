@@ -7,20 +7,25 @@ from dotenv import load_dotenv
 from datetime import date, timedelta
 
 load_dotenv()
-pool = ConnectionPool(conninfo=os.getenv("DATABASE_URL"))
+pool = ConnectionPool(conninfo=os.environ["DATABASE_URL"], kwargs={"options": "-c timezone=Asia/Almaty"})
 
 @contextmanager
 def get_connection():
     with pool.connection() as conn:
         yield conn
 
-def insert_transaction(conn, purpose, value, time):
+def ensure_user(conn, user_id):
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO users (telegram_user_id) VALUES (%s) ON CONFLICT DO NOTHING", (user_id, ))
+
+
+def insert_transaction(conn, user_id, purpose, value, time):
 
     with conn.cursor() as cur:
-        cur.execute("INSERT INTO transactions (purpose, value, time) VALUES (%s, %s, %s)", (purpose, value, time))
+        cur.execute("INSERT INTO transactions (user_id, purpose, value, time) VALUES (%s, %s, %s, %s)", (user_id, purpose, value, time))
 
 
-def get_transactions(conn, start_date, end_date):
+def get_transactions(conn, user_id, start_date, end_date):
 
     if start_date:
         fixed_end = date.fromisoformat(end_date) + timedelta(days=1)
@@ -30,12 +35,13 @@ def get_transactions(conn, start_date, end_date):
     
 
     with conn.cursor(row_factory=dict_row) as cur:
-        result = cur.execute("SELECT * FROM transactions WHERE time >= %s AND time < %s ORDER BY time", (start_date, fixed_end))
+        result = cur.execute("SELECT id, purpose, value, time FROM transactions WHERE user_id = %s AND time >= %s AND time < %s ORDER BY time", (user_id, start_date, fixed_end))
         response = result.fetchall()
         return response
 
 
-def get_summary(conn, start_date, end_date):
+def get_summary(conn, user_id, start_date, end_date):
+    end_date = date.fromisoformat(end_date) + timedelta(days=1)
 
     with conn.cursor(row_factory=dict_row) as cur:
         query = """
@@ -44,12 +50,12 @@ def get_summary(conn, start_date, end_date):
                 -SUM(value) FILTER (WHERE value < 0) AS spendings,
                 COUNT(*) AS n
             FROM transactions
-            WHERE time >= %s AND time < %s
+            WHERE user_id = %s AND time >= %s AND time < %s
         """
-        result = cur.execute(query, (start_date, end_date))
+        result = cur.execute(query, (user_id, start_date, end_date))
         return result.fetchone()
 
-def spending_by_purpose(conn, start_date, end_date, limit=15, keyword=None):
+def spending_by_purpose(conn, user_id, start_date, end_date, limit=15, keyword=None):
 
     end_date = date.fromisoformat(end_date) + timedelta(days=1)
     with conn.cursor(row_factory=dict_row) as cur:
@@ -57,28 +63,28 @@ def spending_by_purpose(conn, start_date, end_date, limit=15, keyword=None):
             query = """
                 SELECT purpose, -SUM(value) AS sum_value, COUNT(*) AS n
                 FROM transactions
-                WHERE time >= %s AND time < %s AND purpose ILIKE "%s" AND value < 0
+                WHERE user_id = %s AND time >= %s AND time < %s AND purpose ILIKE %s AND value < 0
                 GROUP BY purpose
                 ORDER BY sum_value DESC
                 LIMIT %s
                 """
             
-            result = cur.execute(query, (start_date, end_date, f"%{keyword}%", limit))
+            result = cur.execute(query, (user_id, start_date, end_date, f"%{keyword}%", limit))
             return result.fetchall()
         else:
             query = """SELECT purpose, -SUM(value) AS sum_value, COUNT(*) AS n
                 FROM transactions
-                WHERE time >= %s AND time < %s AND value < 0
+                WHERE user_id = %s AND time >= %s AND time < %s AND value < 0
                 GROUP BY purpose
                 ORDER BY sum_value DESC
                 LIMIT %s;
                 """
             
-            result = cur.execute(query, (start_date, end_date, limit))
+            result = cur.execute(query, (user_id, start_date, end_date, limit))
             return result.fetchall()
 
 
-def totals_by_period(conn, start_date, end_date, granularity):
+def totals_by_period(conn, user_id, start_date, end_date, granularity):
 
     if granularity not in ("week", 'day', 'month'):
         raise ValueError("Invalid granularity!")
@@ -94,16 +100,16 @@ def totals_by_period(conn, start_date, end_date, granularity):
             COUNT(*) FILTER(WHERE value < 0) AS n_spendings,
             COUNT(*) FILTER(WHERE value > 0) AS n_income
             FROM transactions
-            WHERE time >= %s AND time < %s
+            WHERE user_id = %s AND time >= %s AND time < %s
             GROUP BY 1
             ORDER BY 1;
             """
 
-        result = cur.execute(query, (granularity, start_date, end_date))
+        result = cur.execute(query, (granularity, user_id, start_date, end_date))
         return result.fetchall()
 
 
-def find_patterns(conn, start_date, end_date):
+def find_patterns(conn, user_id, start_date, end_date):
 
     end_date = date.fromisoformat(end_date) + timedelta(days=1)
     with conn.cursor(row_factory=dict_row) as cur:
@@ -117,15 +123,15 @@ def find_patterns(conn, start_date, end_date):
                     -MAX(value) AS max,
                     -MIN(value) AS min
                 FROM transactions
-                WHERE time >= %s AND time < %s AND value < 0
+                WHERE user_id = %s AND time >= %s AND time < %s AND value < 0
                 GROUP BY purpose
                 HAVING COUNT(DISTINCT date_trunc('month', time)) >= 2;
                 """
 
-        result = cur.execute(query, (start_date, end_date))
+        result = cur.execute(query, (user_id, start_date, end_date))
         return result.fetchall()
 
-def weekdays(conn, start_date, end_date):
+def weekdays(conn, user_id, start_date, end_date):
     end_date = date.fromisoformat(end_date) + timedelta(days=1)
 
     with conn.cursor(row_factory=dict_row) as cur:
@@ -138,10 +144,10 @@ def weekdays(conn, start_date, end_date):
                     COUNT(*) FILTER(WHERE value < 0) AS n,
                     -AVG(value) FILTER(WHERE value < 0) AS average
                 FROM transactions
-                WHERE time >= %s AND time < %s
+                WHERE user_id = %s AND time >= %s AND time < %s
                 GROUP BY 1
                 ORDER BY 1
                 """
 
-        result = cur.execute(query, (start_date, end_date))
+        result = cur.execute(query, (user_id, start_date, end_date))
         return result.fetchall()

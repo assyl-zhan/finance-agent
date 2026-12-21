@@ -3,9 +3,10 @@ from dotenv import load_dotenv
 import os
 import json
 from datetime import date, datetime
-from db.connect import insert_transaction, get_connection, get_transactions, get_summary, spending_by_purpose, totals_by_period, find_patterns, weekdays
+from db.connect import insert_transaction, get_connection, get_transactions, get_summary, spending_by_purpose, totals_by_period, find_patterns, weekdays, ensure_user
 from visuals import total_period_bar_chart, purpose_pie, weekday_bar
 from tools import tools
+from zoneinfo import ZoneInfo
 import psycopg
 from decimal import Decimal
 import traceback
@@ -14,14 +15,14 @@ import telebot
 
 load_dotenv()
 
-client = Anthropic(api_key=os.getenv("API_KEY"))
-image_bot = telebot.TeleBot(token=os.getenv("token"))
+client = Anthropic(api_key=os.environ["API_KEY"])
+image_bot = telebot.TeleBot(token=os.environ["TELEGRAM_TOKEN"])
 
 def send_photo(chat_id, image):
     image_bot.send_photo(chat_id, io.BytesIO(image))
 
 def get_time():
-    return date.today().strftime("%A %Y-%m-%d")
+    return datetime.now(ZoneInfo("Asia/Almaty")).strftime("%A %Y-%m-%d")
 
 def json_default(object):
     if isinstance(object, Decimal):
@@ -72,7 +73,6 @@ def build_system_prompt():
     4. chart_spending_by_purpose for the period.
     5. chart_spending_by_weekday if the period is at least 3 weeks long.
     6. find_recurring for the last 3 months, to point out subscriptions.
-    7. project_month_end if the period includes today's month.
     Skip a step only when it has no data or cannot apply.
     - After the tools, reply with a short summary of at most 6 lines: the totals and the change from the previous period, the biggest category or shop, anything unusual in the trend or in a weekday, subscriptions you found, and the month-end estimate if you have one. End with one concrete observation or suggestion, such as the category where spending grew the most.
     - Use only numbers from the tools. Do not describe how a chart looks. Describe the numbers.
@@ -143,7 +143,7 @@ def build_system_prompt():
     """
     
 
-def run_tool(name, inputs, chat_id):
+def run_tool(name, inputs, chat_id, user_id):
 
     try:
 
@@ -154,38 +154,38 @@ def run_tool(name, inputs, chat_id):
 
                 for transaction in inputs.get("transactions", []):
                 
-                    insert_transaction(conn, **transaction)
+                    insert_transaction(conn, user_id, **transaction)
                 return json.dumps({"status": "ok", "content": f"{length} records are saved"})
 
             elif name == "get_transactions":
                 
-                result = get_transactions(conn, **inputs)
+                result = get_transactions(conn, user_id, **inputs)
                 
                 return json.dumps({"status": "ok", "content": result}, default=json_default)
 
             elif name == "get_summary":
-                result = get_summary(conn, **inputs)
+                result = get_summary(conn, user_id, **inputs)
                 return json.dumps({"status": "ok", "content": result}, default=json_default)
 
             elif name == "spending_by_purpose":
-                result = spending_by_purpose(conn, **inputs)
+                result = spending_by_purpose(conn, user_id, **inputs)
                 return json.dumps({"status": "ok", "content": result}, default=json_default)
 
             elif name == "totals_by_period":
-                result = totals_by_period(conn, **inputs)
+                result = totals_by_period(conn, user_id, **inputs)
                 return json.dumps({"status": "ok", "content": result}, default=json_default)
 
             elif name == "find_recurring":
-                result = find_patterns(conn, **inputs)
+                result = find_patterns(conn, user_id, **inputs)
                 return json.dumps({"status": "ok", "content": result}, default=json_default)
 
             elif name == "spending_by_weekday":
-                result = weekdays(conn, **inputs)
+                result = weekdays(conn, user_id, **inputs)
                 return json.dumps({"status": "ok", "content": result}, default=json_default)
 
             elif name == "chart_totals_by_period":
 
-                rows = totals_by_period(conn, **inputs)
+                rows = totals_by_period(conn, user_id, **inputs)
                 x = [row["period"].strftime("%d %b") for row in rows]
                 y = [float(row["spendings"]) for row in rows]
 
@@ -195,7 +195,7 @@ def run_tool(name, inputs, chat_id):
                 return json.dumps({"status": "ok", "content": "Image sent to the user!"})
 
             elif name == "chart_spending_by_purpose":
-                records = spending_by_purpose(conn, **inputs)
+                records = spending_by_purpose(conn, user_id, **inputs)
 
                 result = purpose_pie(records)
 
@@ -203,7 +203,7 @@ def run_tool(name, inputs, chat_id):
                 return json.dumps({"status": "ok", "content": "Image sent to the user!"})
 
             elif name == "chart_spending_by_weekday":
-                records = weekdays(conn, **inputs)
+                records = weekdays(conn, user_id, **inputs)
                 result = weekday_bar(records)
                 send_photo(chat_id, result)
                 return json.dumps({"status": "ok", "content": "Image sent to the user!"})
@@ -220,18 +220,33 @@ def run_tool(name, inputs, chat_id):
         
     return json.dumps({"status": "error", "content": "Invalid tool name!"})
 
+MAX_MESSAGES = 40
+
+def shorten_history(messages):
+
+    while len(messages) > MAX_MESSAGES:
+        for i in range(1, len(messages)):
+            if messages[i]["role"] == "user" and isinstance(messages[i]["content"], str):
+                del messages[:i]
+                break
+        else:
+            break
 
 
 conversations = {}
 
-def run_turn(chat_id, user_input):
+def run_turn(user_id, chat_id, user_input):
 
-    messages = conversations.setdefault(chat_id, [])
+    messages = conversations.setdefault(user_id, [])
+    shorten_history(messages)
     start = len(messages)
     messages.append({"role": "user", "content": user_input})
 
 
     try:
+
+        with get_connection() as conn:
+            ensure_user(conn, user_id)
 
         while True:
 
@@ -258,7 +273,7 @@ def run_turn(chat_id, user_input):
 
                 for block in response.content:
                     if block.type == "tool_use":
-                        result = run_tool(block.name, block.input, chat_id)
+                        result = run_tool(block.name, block.input, chat_id, user_id)
 
                         tool_result.append({
 
